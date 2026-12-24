@@ -50,16 +50,16 @@ fn main() -> VMResult<()> {
     // Choisir le programme de test
     // let program = forwarding_stress_test(); // Tests de forwarding intensif
     // let program = store_load_forwarding_test_8(); // Tests Store-Load forwarding  immédiat 8
-    let program = memory_intensive_stress_test(); // Test mémoire intensif pour AGU avec optimisations
+    // let program = memory_intensive_stress_test(); // Test mémoire intensif pour AGU avec optimisations
     // let program = create_agu_parallel_optimized_test(); // Test optimisé pour exécution parallèle AGU/ALU
     // let program = create_superscalar_halt_test(); // Test de halt pour architecture superscalaire
-    // let program = punk_program_3(); // Test de branchement pour vérifier le ParallelExecutionEngine
+    let program = punk_program_3(); // Test de branchement pour vérifier le ParallelExecutionEngine
     // let program = store_load_forwarding_test_16(); // Tests Store-Load forwarding  immédiat 16
     // let program = store_load_forwarding_test_32(); // Tests Store-Load forwarding immédiat 32
     // let program = store_load_forwarding_test_64(); // Tests Store-Load forwarding immédiat 64
     //
     // let program = cache_hierarchy_validation_test(); // Test hiérarchie cache L1/L2
-    // let program = punk_program_3(); // Tests de branchement
+    // // let program = punk_program_3(); // Tests de branchement
     // let program= punk_program_5(); // Tests multiples branchements conditionnels et inconditionnels
     // let program = punk_program_3(); // Retour au test original pour confirmer BTB
     // let program = punk_program_4(); // Test de branchement pour vérifier le ParallelExecutionEngine
