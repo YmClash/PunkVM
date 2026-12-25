@@ -9,6 +9,7 @@ pub mod memory;
 pub mod writeback;
 pub mod ras;
 pub mod parallel;
+pub mod superscalar;
 
 use crate::alu::alu::ALU;
 use crate::bytecode::opcodes::Opcode;
@@ -39,11 +40,14 @@ pub struct Pipeline {
     pub hazard_detection: hazard::HazardDetectionUnit,
     /// Unité de forwarding
     pub forwarding: forward::ForwardingUnit,
+    /// Core superscalaire pour fetch/decode multiple
+    superscalar_core: superscalar::SuperscalarCore,
     /// Statistiques du pipeline
     stats: PipelineStats,
     /// Configuration
     enable_forwarding: bool,
     enable_hazard_detection: bool,
+    enable_superscalar: bool,
 }
 
 /// État du pipeline à un instant donné
@@ -262,6 +266,7 @@ impl Pipeline {
         fetch_buffer_size: usize,
         enable_forwarding: bool,
         enable_hazard_detection: bool,
+        enable_superscalar: bool,
     ) -> Self {
         Self {
             state: PipelineState::default(),
@@ -274,9 +279,11 @@ impl Pipeline {
 
             hazard_detection: hazard::HazardDetectionUnit::new(),
             forwarding: forward::ForwardingUnit::new(),
+            superscalar_core: superscalar::SuperscalarCore::new(superscalar::SuperscalarConfig::default()),
             stats: PipelineStats::default(),
             enable_forwarding,
             enable_hazard_detection,
+            enable_superscalar,
         }
     }
 
@@ -290,6 +297,7 @@ impl Pipeline {
         self.writeback.reset();
         self.hazard_detection.reset();
         self.forwarding.reset();
+        self.superscalar_core.reset();
         self.stats = PipelineStats::default();
     }
 
@@ -411,23 +419,68 @@ impl Pipeline {
 
             let sp = registers[16]; // SP (Stack Pointer)
             
-            // ACTIVATION DU PARALLEL EXECUTION ENGINE !
-            // Essayer d'abord process_parallel pour la vraie exécution parallèle
-            let parallel_results = self.execute.process_parallel(
-                &[de_reg_mut.clone()], 
-                alu, 
-                memory, 
-                registers, 
-                sp
-            )?;
-            
-            // S'il y a des résultats parallèles, utiliser le premier
-            let mem_reg = if !parallel_results.is_empty() {
-                parallel_results[0].clone()
+            // ACTIVATION DU SUPERSCALAR EXECUTION ENGINE !
+            let mem_reg = if self.enable_superscalar {
+                // Mode superscalaire : ajouter l'instruction au buffer et tenter l'exécution parallèle
+                println!("DEBUG: Superscalar mode enabled, adding instruction to buffer");
+                
+                // Ajouter l'instruction courante au buffer superscalaire
+                let results = self.execute.process_superscalar(&de_reg_mut, registers, sp)?;
+                
+                // // VÉRIFICATION HALT DANS LES RÉSULTATS SUPERSCALAIRES
+                // for result in &results {
+                //     if result.halted {
+                //         println!("HALT détecté dans les résultats superscalaires, arrêt du pipeline");
+                //         state.halted = true;
+                //         // Flush le pipeline
+                //         state.fetch_decode = None;
+                //         state.decode_execute = None;
+                //         state.execute_memory = Some(result.clone());
+                //         self.state = state.clone();
+                //         return Ok(state);
+                //     }
+                // }
+                //
+                if !results.is_empty() {
+                    // Si on a des résultats, utiliser le premier pour le pipeline principal
+                    results[0].clone()
+                } else {
+                    // Si pas de résultats (buffer pas encore plein), fallback sur dual-issue
+                    // self.execute.process_with_dual_issue(&de_reg_mut, alu, memory, registers, sp)?
+                    self.execute.process_direct(&de_reg_mut, alu)?
+                }
             } else {
-                // Fallback sur l'ancienne méthode si pas de résultats parallèles
-                self.execute.process_with_dual_issue(&de_reg_mut, alu, memory, registers, sp)?
+                // Mode legacy : essayer parallel engine puis dual-issue
+                let parallel_results = self.execute.process_parallel(
+                    &[de_reg_mut.clone()],
+                    alu,
+                    memory,
+                    registers,
+                    sp
+                )?;
+
+                // VÉRIFICATION HALT DANS LES RÉSULTATS PARALLÈLES (MODE LEGACY)
+                // for result in &parallel_results {
+                //     if result.halted {
+                //         println!("HALT détecté dans les résultats parallèles (mode legacy), arrêt du pipeline");
+                //         state.halted = true;
+                //         // Flush le pipeline
+                //         state.fetch_decode = None;
+                //         state.decode_execute = None;
+                //         state.execute_memory = Some(result.clone());
+                //         self.state = state.clone();
+                //         return Ok(state);
+                //     }
+                // }
+
+                if !parallel_results.is_empty() {
+                    parallel_results[0].clone()
+                } else {
+                    // self.execute.process_with_dual_issue(&de_reg_mut, alu, memory, registers, sp)?
+                    self.execute.process_direct(&de_reg_mut, alu)?
+                }
             };
+
 
             // Extraire les valeurs dont nous aurons besoin plus tard
             let branch_pc = de_reg.pc;

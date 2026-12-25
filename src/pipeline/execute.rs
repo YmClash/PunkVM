@@ -5,14 +5,14 @@ use crate::alu::v_alu::{VectorALU, VectorOperation, };
 use crate::alu::fpu::{FPU, FPUOperation, FloatPrecision};
 use crate::alu::agu::{AGU, AGUConfig, AddressingMode, AGUError};
 use std::collections::{VecDeque};
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use crate::bytecode::opcodes::{Opcode, };
 use crate::bytecode::simds::{Vector128, Vector256, VectorDataType, Vector256DataType};
 use crate::pipeline::{DecodeExecuteRegister, ExecuteMemoryRegister};
 use crate::pvm::branch_predictor::{BranchPrediction, BranchPredictor, PredictorType};
 use crate::pipeline::decode::StackOperation;
 use crate::pipeline::parallel::{ExecutionUnit, InstructionPriority, ParallelExecutionEngine, ParallelExecutionStats};
+use crate::pipeline::superscalar::{SuperscalarCore, SuperscalarConfig, SuperscalarStats};
 // use crate::pipeline::parallel::{ParallelExecutionEngine, ParallelExecutionStats, ExecutionUnit, InstructionPriority};
 
 /// Contrôleur dual-issue pour exécution parallèle ALU/AGU
@@ -253,18 +253,20 @@ pub struct ExecuteStage {
     // Unité ALU
     branch_predictor: BranchPredictor,
     /// Unité ALU vectorielle SIMD
-    vector_alu: Rc<RefCell<VectorALU>>,
-    // vector_alu: VectorALU,
+    // vector_alu: Rc<RefCell<VectorALU>>,
+    vector_alu: VectorALU,
     /// Unité de calcul flottant FPU
-    fpu: Rc<RefCell<FPU>>,
-    // fpu: FPU
+    // fpu: Rc<RefCell<FPU>>,
+    fpu: FPU,
     /// Address Generation Unit (AGU) pour calculs d'adresse parallèles
-    agu: Rc<RefCell<AGU>>,
-    // agu: AGU,
+    // agu: Rc<RefCell<AGU>>,
+    agu: AGU,
     /// Dual-Issue Controller pour exécution parallèle ALU/AGU
     dual_issue_controller: DualIssueController,
     /// Moteur d'exécution parallèle
     parallel_engine: ParallelExecutionEngine,
+    /// Core superscalaire pour exécution multi-instructions
+    superscalar_core: SuperscalarCore,
     /// Stats Locales
     branch_predictions:u64,
     branch_hits:u64,
@@ -276,17 +278,36 @@ impl ExecuteStage {
     /// Crée un nouvel étage Execute
     pub fn new() -> Self {
         // Créer les unités d'exécution avec smart pointers
-        let vector_alu = Rc::new(RefCell::new(VectorALU::new()));
-        let fpu = Rc::new(RefCell::new(FPU::new()));
-        let agu = Rc::new(RefCell::new(AGU::new(AGUConfig::default())));
+        // let vector_alu = Rc::new(RefCell::new(VectorALU::new()));
+        let vector_alu = VectorALU::new();
+        // let fpu = Rc::new(RefCell::new(FPU::new()));
+        let fpu = FPU::new();
+        // let agu = Rc::new(RefCell::new(AGU::new(AGUConfig::default())));
+        let agu = AGU::new(AGUConfig::default());
+
+
+
+
+
         
         // Créer le moteur d'exécution parallèle et configurer les références
         let mut parallel_engine = ParallelExecutionEngine::new();
+        // Note: Pour l'instant, on crée de nouvelles instances pour le parallel engine
+        // Dans une version future, on pourrait partager les mêmes instances
         parallel_engine.set_execution_units(
-            // Pour ALU, nous utiliserons une référence externe car ALU n'est pas dans ExecuteStage
-            Rc::new(RefCell::new(ALU::new())),
-            agu.clone(),
-            vector_alu.clone(),
+            Arc::new(Mutex::new(ALU::new())), 
+            Arc::new(Mutex::new(AGU::new(AGUConfig::default()))), 
+            Arc::new(Mutex::new(VectorALU::new())),
+            Arc::new(Mutex::new(FPU::new()))
+        );
+        
+        // Créer le core superscalaire et configurer ses unités d'exécution
+        let mut superscalar_core = SuperscalarCore::new(SuperscalarConfig::default());
+        superscalar_core.parallel_engine.set_execution_units(
+            Arc::new(Mutex::new(ALU::new())),
+            Arc::new(Mutex::new(AGU::new(AGUConfig::default()))),
+            Arc::new(Mutex::new(VectorALU::new())),
+            Arc::new(Mutex::new(FPU::new()))
         );
         
         Self {
@@ -296,13 +317,14 @@ impl ExecuteStage {
             agu,
             dual_issue_controller: DualIssueController::new(),
             parallel_engine,
+            superscalar_core,
             branch_predictions: 0,
             branch_hits: 0,
             current_cycle: 0,
         }
     }
 
-    /// Traite l'étage Execute avec fallback sur dual-issue si pas prêt pour parallel
+    /// Traite l'étage Execute avec le moteur d'exécution parallèle
     pub fn process_parallel(
         &mut self,
         instructions: &[DecodeExecuteRegister],
@@ -311,21 +333,52 @@ impl ExecuteStage {
         registers: &[u64],
         sp: u64,
     ) -> Result<Vec<ExecuteMemoryRegister>, String> {
-        // Pour l'instant, utiliser directement process_with_dual_issue
-        // Le ParallelExecutionEngine sera activé progressivement dans les prochaines phases
-        
         if instructions.is_empty() {
             return Ok(vec![]);
         }
         
-        // Utiliser la méthode éprouvée dual-issue
-        let result = self.process_with_dual_issue(&instructions[0], alu, memory, registers, sp)?;
+        // Avancer le cycle du moteur parallèle
+        self.parallel_engine.advance_cycle();
         
-        // Logging pour debug
-        println!("PARALLEL ENGINE: Exécution fallback pour instruction {:?}", 
-                 instructions[0].instruction.opcode);
+        // Analyser et enqueuer les instructions
+        for instr in instructions {
+            let (exec_unit, priority) = ParallelExecutionEngine::analyze_instruction(instr);
+            
+            // Enqueuer l'instruction dans le moteur parallèle
+            if let Err(e) = self.parallel_engine.enqueue_instruction(
+                instr.clone(), 
+                exec_unit.clone(), 
+                priority
+            ) {
+                println!("PARALLEL ENGINE: Erreur enqueueing: {}", e);
+            }
+            
+            // Mettre à jour les statistiques du dual-issue controller
+            self.dual_issue_controller.total_instructions += 1;
+            match exec_unit {
+                ExecutionUnit::ALU => self.dual_issue_controller.alu_only_instructions += 1,
+                ExecutionUnit::AGU => self.dual_issue_controller.agu_only_instructions += 1,
+                _ => {}
+            }
+        }
         
-        Ok(vec![result])
+        // Mettre à jour l'état ready des instructions
+        self.parallel_engine.update_ready_status();
+        
+        // Exécuter les instructions prêtes en parallèle
+        let mut results = self.parallel_engine.execute_ready_instructions(registers, sp);
+        
+        // Si aucun résultat du moteur parallèle, fallback sur dual-issue pour compatibilité
+        if results.is_empty() && !instructions.is_empty() {
+            println!("PARALLEL ENGINE: Fallback sur dual-issue");
+            let result = self.process_with_dual_issue(&instructions[0], alu, memory, registers, sp)?;
+            results.push(result);
+        } else if results.len() > 1 {
+            println!("PARALLEL ENGINE: {} instructions exécutées en parallèle!", results.len());
+            self.dual_issue_controller.parallel_executions += 1;
+        }
+        
+        Ok(results)
     }
     
     /// Traite l'étage Execute avec dual-issue controller pour exécution parallèle
@@ -338,7 +391,7 @@ impl ExecuteStage {
         sp: u64,
     ) -> Result<ExecuteMemoryRegister, String> {
         // Mettre à jour le cycle pour l'AGU
-        self.agu.borrow_mut().update_cycle(self.current_cycle);
+        self.agu.update_cycle(self.current_cycle);
         self.current_cycle += 1;
         
         // Analyser l'instruction pour le dual-issue
@@ -389,7 +442,7 @@ impl ExecuteStage {
         sp: u64,
     ) -> Result<ExecuteMemoryRegister, String> {
         // Mettre à jour le cycle pour l'AGU
-        self.agu.borrow_mut().update_cycle(self.current_cycle);
+        self.agu.update_cycle(self.current_cycle);
         self.current_cycle += 1;
         
         // Vérifier le type d'instruction
@@ -434,7 +487,7 @@ impl ExecuteStage {
                     .map_err(|e| format!("SIMD128Load: Erreur lecture mémoire: {}", e))?;
                 
                 // Écrire dans le registre vectoriel
-                self.vector_alu.borrow_mut().write_v128(dst_reg as u8, vector)
+                self.vector_alu.write_v128(dst_reg as u8, vector)
                     .map_err(|e| format!("SIMD128Load: Erreur écriture registre V128: {}", e))?;
                 
                 println!("SIMD128Load: Vector loaded into V{}", dst_reg);
@@ -450,7 +503,7 @@ impl ExecuteStage {
                 println!("SIMD128Store: Storing vector V{} to memory address 0x{:08X}", src_reg, addr);
                 
                 // Lire le vecteur du registre source
-                let vector = self.vector_alu.borrow_mut().read_v128(src_reg as u8)
+                let vector = self.vector_alu.read_v128(src_reg as u8)
                     .map_err(|e| format!("SIMD128Store: Erreur lecture registre V128: {}", e))?;
                 
                 // Stocker le vecteur en mémoire
@@ -474,7 +527,7 @@ impl ExecuteStage {
                     .map_err(|e| format!("SIMD256Load: Erreur lecture mémoire: {}", e))?;
                 
                 // Écrire dans le registre vectoriel
-                self.vector_alu.borrow_mut().write_v256(dst_reg as u8, vector)
+                self.vector_alu.write_v256(dst_reg as u8, vector)
                     .map_err(|e| format!("SIMD256Load: Erreur écriture registre V256: {}", e))?;
                 
                 println!("SIMD256Load: Vector loaded into Y{}", dst_reg);
@@ -490,7 +543,7 @@ impl ExecuteStage {
                 println!("SIMD256Store: Storing vector Y{} to memory address 0x{:08X}", src_reg, addr);
                 
                 // Lire le vecteur du registre source
-                let vector = self.vector_alu.borrow_mut().read_v256(src_reg as u8)
+                let vector = self.vector_alu.read_v256(src_reg as u8)
                     .map_err(|e| format!("SIMD256Store: Erreur lecture registre V256: {}", e))?;
                 
                 // Stocker le vecteur en mémoire
@@ -1019,9 +1072,6 @@ impl ExecuteStage {
             mem_addr,
             branch_target,
             branch_taken,
-            // branch_prediction_correct: ex_reg
-            //     .branch_prediction
-            //     .map(|pred| (pred == BranchPrediction::Taken) == branch_taken), // Pas encore implémenté
             branch_prediction_correct,
             stack_operation,
             stack_result,
@@ -1107,7 +1157,7 @@ impl ExecuteStage {
                 
                 // Créer un vecteur par défaut pour l'instant (sera remplacé par le vrai load mémoire)
                 let default_vector = Vector128 { i32x4: [0, 0, 0, 0] };
-                self.vector_alu.borrow_mut().write_v128(dst_reg, default_vector)
+                self.vector_alu.write_v128(dst_reg, default_vector)
                     .map_err(|e| format!("Erreur écriture registre V128: {}", e))?;
                 return Ok(());
             }
@@ -1118,7 +1168,7 @@ impl ExecuteStage {
                 println!("SIMD128Store: Storing vector V{} to memory", src1_reg);
                 
                 // Lire le vecteur du registre source
-                let vector = self.vector_alu.borrow_mut().read_v128(src1_reg)
+                let vector = self.vector_alu.read_v128(src1_reg)
                     .map_err(|e| format!("Erreur lecture registre V128: {}", e))?;
                 
                 // Implementer dans
@@ -1129,9 +1179,9 @@ impl ExecuteStage {
             }
             Opcode::Simd128Mov => {
                 // Mov vectoriel simple
-                let src_vector = self.vector_alu.borrow_mut().read_v128(src1_reg)
+                let src_vector = self.vector_alu.read_v128(src1_reg)
                     .map_err(|e| format!("Erreur lecture registre V128: {}", e))?;
-                self.vector_alu.borrow_mut().write_v128(dst_reg, src_vector)
+                self.vector_alu.write_v128(dst_reg, src_vector)
                     .map_err(|e| format!("Erreur écriture registre V128: {}", e))?;
                 return Ok(());
             }
@@ -1213,7 +1263,7 @@ impl ExecuteStage {
                 };
                 
                 // Écrire le vecteur dans le registre destination
-                self.vector_alu.borrow_mut().write_v128(dst_reg, vector)
+                self.vector_alu.write_v128(dst_reg, vector)
                     .map_err(|e| format!("Erreur écriture registre V128: {}", e))?;
                 
                 println!("SIMD128Const: Loaded constant vector into V{}", dst_reg);
@@ -1228,7 +1278,7 @@ impl ExecuteStage {
             _ => VectorDataType::I32x4, // Type par défaut pour les autres opérations
         };
 
-        self.vector_alu.borrow_mut().execute_v128(
+        self.vector_alu.execute_v128(
             operation,
             dst_reg,
             src1_reg,
@@ -1261,9 +1311,9 @@ impl ExecuteStage {
             Opcode::Simd256Shuffle => VectorOperation::Shuffle,
             Opcode::Simd256Mov => {
                 // Mov vectoriel simple
-                let src_vector = self.vector_alu.borrow_mut().read_v256(src1_reg)
+                let src_vector = self.vector_alu.read_v256(src1_reg)
                     .map_err(|e| format!("Erreur lecture registre V256: {}", e))?;
-                self.vector_alu.borrow_mut().write_v256(dst_reg, src_vector)
+                self.vector_alu.write_v256(dst_reg, src_vector)
                     .map_err(|e| format!("Erreur écriture registre V256: {}", e))?;
                 return Ok(());
             }
@@ -1273,7 +1323,7 @@ impl ExecuteStage {
                 
                 // Créer un vecteur par défaut pour l'instant (sera remplacé par le vrai load mémoire)
                 let default_vector = Vector256 { i32x8: [0, 0, 0, 0, 0, 0, 0, 0] };
-                self.vector_alu.borrow_mut().write_v256(dst_reg, default_vector)
+                self.vector_alu.write_v256(dst_reg, default_vector)
                     .map_err(|e| format!("Erreur écriture registre V256: {}", e))?;
                 return Ok(());
             }
@@ -1282,7 +1332,7 @@ impl ExecuteStage {
                 println!("SIMD256Store: Storing vector Y{} to memory", src1_reg);
                 
                 // Lire le vecteur du registre source
-                let vector = self.vector_alu.borrow_mut().read_v256(src1_reg)
+                let vector = self.vector_alu.read_v256(src1_reg)
                     .map_err(|e| format!("Erreur lecture registre V256: {}", e))?;
                 
                 // Implementer dans process_with_memory() et aussi process_simd_memory_operations()
@@ -1387,7 +1437,7 @@ impl ExecuteStage {
                 };
                 
                 // Écrire le vecteur dans le registre destination
-                self.vector_alu.borrow_mut().write_v256(dst_reg, vector)
+                self.vector_alu.write_v256(dst_reg, vector)
                     .map_err(|e| format!("Erreur écriture registre V256: {}", e))?;
                 
                 println!("SIMD256Const: Loaded constant vector into Y{}", dst_reg);
@@ -1402,7 +1452,7 @@ impl ExecuteStage {
             _ => Vector256DataType::I32x8, // Type par défaut pour les autres opérations
         };
 
-        self.vector_alu.borrow_mut().execute_v256(
+        self.vector_alu.execute_v256(
             operation,
             dst_reg,
             src1_reg,
@@ -1433,29 +1483,29 @@ impl ExecuteStage {
             Opcode::FpuRound => FPUOperation::Round,
             Opcode::FpuMov => {
                 // Mov FPU simple
-                let src_value = self.fpu.borrow_mut().read_fp_register(src1_reg)
+                let src_value = self.fpu.read_fp_register(src1_reg)
                     .map_err(|e| format!("Erreur lecture registre FPU: {}", e))?;
-                self.fpu.borrow_mut().write_fp_register(dst_reg, src_value)
+                self.fpu.write_fp_register(dst_reg, src_value)
                     .map_err(|e| format!("Erreur écriture registre FPU: {}", e))?;
                 return Ok(src_value);
             }
             _ => return Err(format!("Opération FPU non supportée: {:?}", opcode)),
         };
 
-        self.fpu.borrow_mut().execute(operation, dst_reg, src1_reg, src2_reg, precision)
+        self.fpu.execute(operation, dst_reg, src1_reg, src2_reg, precision)
             .map_err(|e| format!("Erreur exécution FPU: {}", e))?;
 
         // Retourner la valeur du registre de destination
-        self.fpu.borrow_mut().read_fp_register(dst_reg)
+        self.fpu.read_fp_register(dst_reg)
             .map_err(|e| format!("Erreur lecture résultat FPU: {}", e))
     }
 
     /// Réinitialise l'étage Execute
     pub fn reset(&mut self) {
         self.branch_predictor = BranchPredictor::new(PredictorType::Dynamic);
-        self.vector_alu.borrow_mut().reset();
-        self.fpu.borrow_mut().reset();
-        self.agu.borrow_mut().reset();
+        self.vector_alu.reset();
+        self.fpu.reset();
+        self.agu.reset();
         self.dual_issue_controller.reset();
         self.parallel_engine = ParallelExecutionEngine::new();
         self.branch_predictions = 0;
@@ -1474,15 +1524,18 @@ impl ExecuteStage {
     }
 
     /// Accès aux unités d'exécution via Rc<RefCell<T>>
-    pub fn get_vector_alu_ref(&self) -> &Rc<RefCell<VectorALU>> {
+    // pub fn get_vector_alu_ref(&self) -> &Rc<RefCell<VectorALU>> {
+    //     &self.vector_alu
+    // }
+    pub fn get_vector_alu_ref(&self) -> &VectorALU {
         &self.vector_alu
     }
     
-    pub fn get_fpu_ref(&self) -> &Rc<RefCell<FPU>> {
+    pub fn get_fpu_ref(&self) -> &FPU {
         &self.fpu
     }
     
-    pub fn get_agu_ref(&self) -> &Rc<RefCell<AGU>> {
+    pub fn get_agu_ref(&self) -> &AGU {
         &self.agu
     }
     
@@ -1661,7 +1714,7 @@ impl ExecuteStage {
         };
         
         // Calculer l'adresse avec l'AGU
-        match self.agu.borrow_mut().calculate_address(addressing_mode, registers, ex_reg.pc as u64, sp) {
+        match self.agu.calculate_address(addressing_mode, registers, ex_reg.pc as u64, sp) {
             Ok(address) => {
                 println!("AGU: Successfully calculated address 0x{:X} using {:?}", 
                          address, addressing_mode);
@@ -1680,19 +1733,102 @@ impl ExecuteStage {
     
     /// Obtient les statistiques de l'AGU
     pub fn get_agu_stats(&self) -> crate::alu::agu::AGUStats {
-        self.agu.borrow().get_stats().clone()
+        self.agu.get_stats().clone()
     }
     
     /// Obtient les statistiques de stride prediction
     pub fn get_agu_stride_stats(&self) -> (u64, u64, f64) {
-        self.agu.borrow().get_stride_stats()
+        self.agu.get_stride_stats()
     }
     
     /// Obtient les statistiques du cache de base
     pub fn get_agu_base_cache_stats(&self) -> (u64, u64, f64) {
-        self.agu.borrow().get_base_cache_stats()
+        self.agu.get_base_cache_stats()
+    }
+
+    /// Traite l'étage Execute avec architecture superscalaire
+    pub fn process_superscalar(
+        &mut self,
+        de_reg: &DecodeExecuteRegister,
+        registers: &[u64],
+        sp: u64,
+    ) -> Result<Vec<ExecuteMemoryRegister>, String> {
+        // Ajouter l'instruction décodée au buffer superscalaire et exécuter
+        self.superscalar_core.add_and_execute(
+            de_reg.clone(),
+            registers,
+            sp,
+        )
+    }
+
+    /// Obtient les statistiques du core superscalaire
+    pub fn get_superscalar_stats(&self) -> &SuperscalarStats {
+        &self.superscalar_core.stats
+    }
+
+    /// Obtient les statistiques du moteur parallèle depuis le superscalar core
+    pub fn get_superscalar_parallel_stats(&self) -> &ParallelExecutionStats {
+        self.superscalar_core.get_parallel_stats()
+    }
+
+    /// Reset le core superscalaire
+    pub fn reset_superscalar(&mut self) {
+        self.superscalar_core.reset();
     }
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::alu::alu::ALU;
 use crate::alu::agu::AGUStats;
+use crate::alu::v_alu::VectorALU;
 use crate::bytecode::files::SegmentType::{Code, Data, ReadOnlyData};
 use crate::debug::{PipelineTracer, TracerConfig};
 use crate::pipeline::Pipeline;
@@ -33,6 +34,7 @@ pub struct VMConfig {
     pub enable_forwarding: bool,       // Active ou désactive le forwarding
     pub enable_hazard_detection: bool, // Active ou désactive la détection de hazards
     pub enable_tracing: bool,          // Active ou désactive le traçage
+    pub enable_superscalar: bool,      // Active ou désactive l'exécution superscalaire
 }
 
 impl Default for VMConfig {
@@ -51,6 +53,7 @@ impl Default for VMConfig {
             enable_forwarding: true,
             enable_hazard_detection: true,
             enable_tracing: true,
+            enable_superscalar: false,  // Désactivé par défaut
         }
     }
 }
@@ -204,6 +207,7 @@ impl PunkVM {
                 config.fetch_buffer_size,
                 config.enable_forwarding,
                 config.enable_hazard_detection,
+                config.enable_superscalar,
             ),
             alu: ALU::new(),
             memory: Memory::new(memory_config),
@@ -450,16 +454,16 @@ impl PunkVM {
             stack_max_depth: self.stack_stats.max_depth,
 
             // Statistiques SIMD récupérées du VectorALU
-            simd128_ops: self.get_vector_alu().borrow().get_simd_stats().simd128_ops,
-            simd256_ops: self.get_vector_alu().borrow().get_simd_stats().simd256_ops,
-            simd_total_cycles: self.get_vector_alu().borrow().get_simd_stats().total_simd_cycles,
-            simd_ops_per_cycle: self.get_vector_alu().borrow().get_simd_stats().simd_ops_per_cycle,
-            simd_parallel_ops: self.get_vector_alu().borrow().get_simd_stats().parallel_ops,
+            simd128_ops: self.get_vector_alu().get_simd_stats().simd128_ops,
+            simd256_ops: self.get_vector_alu().get_simd_stats().simd256_ops,
+            simd_total_cycles: self.get_vector_alu().get_simd_stats().total_simd_cycles,
+            simd_ops_per_cycle: self.get_vector_alu().get_simd_stats().simd_ops_per_cycle,
+            simd_parallel_ops: self.get_vector_alu().get_simd_stats().parallel_ops,
             
             // Statistiques du cache d'opérations SIMD
-            simd_cache_hits: self.get_vector_alu().borrow().get_cache_stats().0,
-            simd_cache_misses: self.get_vector_alu().borrow().get_cache_stats().1,
-            simd_cache_hit_rate: self.get_vector_alu().borrow().get_cache_stats().2,
+            simd_cache_hits: self.get_vector_alu().get_cache_stats().0,
+            simd_cache_misses: self.get_vector_alu().get_cache_stats().1,
+            simd_cache_hit_rate: self.get_vector_alu().get_cache_stats().2,
             
             // Statistiques AGU récupérées de l'ExecuteStage
             agu_total_calculations: self.get_agu_stats().total_calculations,
@@ -572,8 +576,13 @@ impl PunkVM {
         self.get_ras_stats()
     }
 
+    /// Obtient les statistiques du core superscalaire
+    pub fn get_superscalar_stats(&self) -> &crate::pipeline::superscalar::SuperscalarStats {
+        self.pipeline.get_execute_stage().get_superscalar_stats()
+    }
+
     /// Retourne une référence au VectorALU pour accéder aux registres vectoriels
-    pub fn get_vector_alu(&self) -> &std::rc::Rc<std::cell::RefCell<crate::alu::v_alu::VectorALU>> {
+    pub fn get_vector_alu(&self) -> &VectorALU {
         self.pipeline.get_execute_stage().get_vector_alu_ref()
     }
 
